@@ -163,6 +163,12 @@ Request routing
 .. autoclass:: Route
     :members:
 
+.. autoclass:: RouteInfo
+    :members:
+
+.. autoclass:: RouteConflict
+    :members:
+
 
 Templating
 ==========

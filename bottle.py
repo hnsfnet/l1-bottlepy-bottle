@@ -575,6 +575,155 @@ class Route:
             self.method, self.rule, cb.__module__, getattr(cb, '__name__', '?')
         )
 
+
+class RouteInfo:
+    """ A read-only, introspection-friendly snapshot of a single registered
+        :class:`Route`. Use :meth:`Bottle.inspect_routes` to obtain a list of
+        these for an application.
+
+        Each instance exposes the most useful metadata about a route in a plain,
+        serializable form: the path :attr:`rule`, HTTP :attr:`method`, the
+        resolved :attr:`callback` and its :attr:`name`, the optional route
+        :attr:`name`, the list of dynamic URL :attr:`params`, and flags that tell
+        you whether the route is a mount-point (:attr:`is_mount`) or wrapped by
+        plugins (:attr:`plugins`). Because the data is plain (see
+        :meth:`as_dict`) it can be reused in documentation examples, test
+        assertions or by plugins, not just throw-away debug scripts.
+    """
+
+    def __init__(self, route):
+        #: The wrapped :class:`Route` instance.
+        self.route = route
+        #: The path-rule string (e.g. ``/wiki/<page>``).
+        self.rule = route.rule
+        #: The HTTP method as a string (e.g. ``GET`` or ``PROXY`` for mounts).
+        self.method = route.method
+        #: The route name (see :meth:`Bottle.route`) or ``None``.
+        self.name = route.name
+
+        # Mount-points store their metadata as a (flattened) ``mountpoint.*``
+        # config namespace, see :meth:`Bottle._mount_wsgi`.
+        mount_prefix = route.config.get('mountpoint.prefix')
+        #: ``True`` if this route proxies a mounted WSGI/Bottle application.
+        self.is_mount = mount_prefix is not None
+        #: The mount prefix if this is a mount-point, else ``None``.
+        self.mount_prefix = mount_prefix
+
+        if self.is_mount:
+            # For mounts, report the mounted application/callable as the target
+            # rather than the internal proxy wrapper. This is both clearer and
+            # avoids un-wrapping a closure that has no ``__wrapped__``.
+            callback = route.config.get('mountpoint.target')
+        else:
+            callback = route.get_undecorated_callback()
+        #: The original (undecorated) callback, or the mounted target.
+        self.callback = callback
+        #: The callback ``__name__`` (or ``None``).
+        self.callback_name = getattr(callback, '__name__', None)
+        #: The module the callback is defined in (or ``None``).
+        self.callback_module = getattr(callback, '__module__', None)
+
+        #: A list of the dynamic URL parameters, in order of appearance. Each
+        #: item is a dict with ``name`` (``None`` for anonymous wildcards),
+        #: ``filter`` (the filter name, e.g. ``int``, ``re``) and ``config``.
+        self.params = []
+        #: A structural signature of the rule. Two routes with the same
+        #: :attr:`method` and ``signature`` compile to the same router pattern
+        #: and therefore collide (see :meth:`Bottle.find_route_conflicts`).
+        self.signature = self._build_signature(route)
+        #: ``True`` if the rule contains at least one wildcard.
+        self.is_dynamic = bool(self.params)
+
+        #: Names of the plugins that actually wrap this route's callback. This
+        #: reflects ``app.plugins`` minus this route's skip-list, so it shows
+        #: what is really applied rather than what is merely installed.
+        self.plugins = [getattr(p, 'name', None) or type(p).__name__
+                        for p in route.all_plugins()]
+
+    def _build_signature(self, route):
+        tokens = []
+        for name, mode, conf in route.app.router._itertokens(route.rule):
+            if mode:  # A dynamic wildcard token.
+                self.params.append(
+                    {'name': name or None, 'filter': mode, 'config': conf})
+                tokens.append(('<>', mode, conf))
+            elif name:  # A non-empty literal token.
+                tokens.append(name)
+        return tuple(tokens)
+
+    def as_dict(self):
+        """ Return a plain ``dict`` describing this route. The result only
+            contains built-in types and is therefore safe to serialize to JSON,
+            compare in tests or feed into a template. """
+        return {
+            'rule': self.rule,
+            'method': self.method,
+            'name': self.name,
+            'callback': self.callback_name,
+            'module': self.callback_module,
+            'params': [dict(p) for p in self.params],
+            'dynamic': self.is_dynamic,
+            'mount': self.is_mount,
+            'mount_prefix': self.mount_prefix,
+            'plugins': list(self.plugins),
+        }
+
+    def __repr__(self):
+        if self.is_mount:
+            target = 'mount->%s' % self.mount_prefix
+        else:
+            target = '%s:%s' % (self.callback_module, self.callback_name)
+        name = ' (%s)' % self.name if self.name else ''
+        return '<RouteInfo %s %s -> %s%s>' % (
+            self.method, self.rule, target, name)
+
+
+class RouteConflict:
+    """ Describes a group of routes that collide with each other. All routes in
+        the group share the same HTTP :attr:`method` and compile to the same
+        internal router pattern, so only :attr:`effective` is reachable while the
+        others are silently shadowed.
+
+        :attr:`kind` is ``'duplicate'`` when the colliding routes use the exact
+        same rule string (the same route registered twice), or ``'shadowed'``
+        when they use different rule strings that happen to produce the same
+        pattern (for example ``/x/<a>`` and ``/x/<b>``).
+    """
+
+    def __init__(self, method, routes):
+        #: The shared HTTP method of the colliding routes.
+        self.method = method
+        #: All colliding :class:`RouteInfo` objects, in registration order.
+        self.routes = routes
+        #: The route that actually wins, i.e. the last one registered.
+        self.effective = routes[-1]
+        #: The routes that are unreachable because of the collision.
+        self.shadowed = routes[:-1]
+        #: Either ``'duplicate'`` or ``'shadowed'`` (see class docs).
+        self.kind = 'duplicate' if len(set(r.rule for r in routes)) == 1 \
+            else 'shadowed'
+
+    @property
+    def message(self):
+        """ A human-readable description of the conflict. """
+        if self.kind == 'duplicate':
+            return ('%s %s is registered %d times; only the last callback '
+                    '(%s) is reachable.' % (self.method, self.effective.rule,
+                                            len(self.routes),
+                                            self.effective.callback_name))
+        rules = ', '.join(sorted(set(r.rule for r in self.routes)))
+        return ('%s routes [%s] map to the same pattern; only %r (%s) is '
+                'reachable, the others are shadowed.' % (
+                    self.method, rules, self.effective.rule,
+                    self.effective.callback_name))
+
+    def __repr__(self):
+        return '<RouteConflict %s %s (%d routes)>' % (
+            self.kind, self.effective.rule, len(self.routes))
+
+    def __str__(self):
+        return self.message
+
 ###############################################################################
 # Application Object ###########################################################
 ###############################################################################
@@ -843,6 +992,39 @@ class Bottle:
         self.routes.append(route)
         self.router.add(route.rule, route.method, route, name=route.name)
         if DEBUG: route.prepare()
+
+    def inspect_routes(self):
+        """ Return a list of :class:`RouteInfo` objects, one for each route
+            currently registered with this application, in registration order.
+
+            This is a convenient, reusable way to introspect an application
+            without poking at internal router structures. The returned objects
+            expose the rule, HTTP method, callback, route name and dynamic
+            parameters of every route, and flag mount-points and plugin-wrapped
+            routes. See also :meth:`find_route_conflicts`. """
+        return [RouteInfo(route) for route in self.routes]
+
+    def find_route_conflicts(self):
+        """ Inspect all registered routes and return a list of
+            :class:`RouteConflict` objects describing duplicate or shadowed
+            routes.
+
+            A conflict is reported whenever two or more routes share the same
+            HTTP method and compile to the same router pattern, because the
+            router silently keeps only the last one of those. This surfaces
+            mistakes (e.g. the same path registered twice, or ``/x/<a>`` and
+            ``/x/<b>``) that would otherwise be swallowed without notice. An
+            empty list is returned when no conflicts are found. """
+        groups = {}
+        order = []
+        for info in self.inspect_routes():
+            key = (info.method, info.signature)
+            if key not in groups:
+                groups[key] = []
+                order.append(key)
+            groups[key].append(info)
+        return [RouteConflict(method, groups[(method, sig)])
+                for (method, sig) in order if len(groups[(method, sig)]) > 1]
 
     def route(self,
               path=None,

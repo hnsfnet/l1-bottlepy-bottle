@@ -113,3 +113,102 @@ In fact, any :class:`Bottle` instance routing can be configured same way::
     app = Bottle()
     setup_routing(app)
 
+
+
+Inspecting Routes
+--------------------------------------------------------------------------------
+
+.. versionadded:: 0.14
+
+Once an application grows, it is easy to lose track of which routes are actually
+registered, what callbacks they map to, or whether two routes accidentally
+collide. Instead of poking at internal router structures, you can ask the
+application directly with :meth:`Bottle.inspect_routes`. It returns a list of
+:class:`RouteInfo` objects, one per registered route, in registration order::
+
+    app = Bottle()
+
+    @app.route('/')
+    def index():
+        ...
+
+    @app.route('/users/<id:int>', method=['GET', 'POST'], name='user')
+    def user(id):
+        ...
+
+    for info in app.inspect_routes():
+        print(info.method, info.rule, '->', info.callback_name)
+
+    # GET / -> index
+    # GET /users/<id:int> -> user
+    # POST /users/<id:int> -> user
+
+Each :class:`RouteInfo` carries the most useful metadata about a route: the
+path :attr:`~RouteInfo.rule`, the HTTP :attr:`~RouteInfo.method`, the resolved
+:attr:`~RouteInfo.callback_name`, the optional route :attr:`~RouteInfo.name`, the
+list of dynamic URL :attr:`~RouteInfo.params` (each with its ``name``, ``filter``
+and ``config``), and flags such as :attr:`~RouteInfo.is_dynamic`,
+:attr:`~RouteInfo.is_mount` and the effective :attr:`~RouteInfo.plugins`. The data
+is plain and serializable, so it is just as useful in documentation examples,
+test assertions or plugins as it is for quick debugging::
+
+    info = app.inspect_routes()[1]
+    info.as_dict()
+    # {'rule': '/users/<id:int>', 'method': 'GET', 'name': 'user',
+    #  'callback': 'user', 'module': '...', 'dynamic': True, 'mount': False,
+    #  'mount_prefix': None, 'plugins': ['template', 'json'],
+    #  'params': [{'name': 'id', 'filter': 'int', 'config': None}]}
+
+Mounted applications are resolved to the routes that actually take effect. A
+mounted :class:`Bottle` child shows up as ordinary routes carrying the mount
+prefix, while a plain WSGI mount is flagged with :attr:`~RouteInfo.is_mount` and
+its :attr:`~RouteInfo.mount_prefix`, so the output is never ambiguous.
+
+
+Finding Route Conflicts
+--------------------------------------------------------------------------------
+
+.. versionadded:: 0.14
+
+When two routes share the same HTTP method and compile to the same internal
+pattern, the router silently keeps only the last one. This is a common source of
+"why is my route not called?" confusion. :meth:`Bottle.find_route_conflicts`
+surfaces these cases as a list of :class:`RouteConflict` objects (an empty list
+means everything is fine)::
+
+    app = Bottle()
+
+    @app.route('/page')
+    def page_a():
+        ...
+
+    @app.route('/page')          # same rule again -> duplicate
+    def page_b():
+        ...
+
+    @app.route('/item/<a>')
+    def item_a(a):
+        ...
+
+    @app.route('/item/<b>')      # same pattern, different name -> shadowed
+    def item_b(b):
+        ...
+
+    for conflict in app.find_route_conflicts():
+        print(conflict.kind, '::', conflict.message)
+
+    # duplicate :: GET /page is registered 2 times; only the last callback
+    #              (page_b) is reachable.
+    # shadowed  :: GET routes [/item/<a>, /item/<b>] map to the same pattern;
+    #              only '/item/<b>' (item_b) is reachable, the others are shadowed.
+
+Each :class:`RouteConflict` tells you which route actually wins
+(:attr:`~RouteConflict.effective`), which ones are unreachable
+(:attr:`~RouteConflict.shadowed`), and whether the clash is an exact
+``'duplicate'`` or a ``'shadowed'`` pattern collision
+(:attr:`~RouteConflict.kind`). A quick way to fail fast during development or in
+a test is::
+
+    conflicts = app.find_route_conflicts()
+    assert not conflicts, "\n".join(str(c) for c in conflicts)
+
