@@ -113,3 +113,102 @@ In fact, any :class:`Bottle` instance routing can be configured same way::
     app = Bottle()
     setup_routing(app)
 
+
+
+Route Introspection
+--------------------------------------------------------------------------------
+
+Bottle provides built-in tools to inspect the routes registered on an application. This is useful for debugging, documentation generation, and testing.
+
+Listing Routes
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use :meth:`Bottle.list_routes` to get a list of :class:`RouteInfo` namedtuples describing all registered routes::
+
+    from bottle import Bottle
+
+    app = Bottle()
+
+    @app.route('/hello/<name>', name='greet')
+    def hello(name):
+        return 'Hello %s' % name
+
+    @app.route('/api/data', method='GET')
+    def data():
+        return {'key': 'value'}
+
+    for info in app.list_routes():
+        print(info.method, info.rule, info.callback_name, info.params)
+
+    # GET /hello/<name> __main__:hello ('name',)
+    # GET /api/data __main__:data ()
+
+Each :class:`RouteInfo` includes the URL rule, HTTP method, original callback, a human-readable callback name, the route name (if any), dynamic parameter names, route-specific plugins, whether the route is dynamic, the mount point (if applicable), and route-specific configuration.
+
+Filtering Routes
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:meth:`Bottle.list_routes` supports optional filters that combine with AND logic:
+
+- ``method`` — filter by HTTP method (case-insensitive):
+
+  .. code-block:: python
+
+      app.list_routes(method='GET')
+
+- ``name`` — filter by exact named-route identifier:
+
+  .. code-block:: python
+
+      app.list_routes(name='greet')
+
+- ``rule`` — filter by substring match on the URL rule:
+
+  .. code-block:: python
+
+      app.list_routes(rule='/api')
+
+Detecting Route Conflicts
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:meth:`Bottle.check_routes` scans for duplicate or conflicting registrations and returns a list of warning strings. Each issue is also emitted as a :exc:`RuntimeWarning`::
+
+    app = Bottle()
+
+    @app.route('/dup', method='GET')
+    def first():
+        return 'first'
+
+    @app.route('/dup', method='GET')
+    def second():
+        return 'second'
+
+    issues = app.check_routes()
+    # ['Duplicate route: GET /dup is handled by <function second ...> but was previously registered by <function first ...>']
+
+Detected issues include:
+
+- **Duplicate (rule, method)** pairs with different callbacks
+- **Named-route collisions** where the same name maps to different rules or callbacks
+- **ANY-method shadowing** where a catch-all ``ANY`` route hides specific-method routes
+
+Mounted Applications
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Routes from mounted applications appear in the parent's :meth:`list_routes` output with their prefixed rule and a non-``None`` ``mountpoint`` field::
+
+    parent = Bottle()
+    child = Bottle()
+
+    @child.route('/hello')
+    def hello():
+        return 'hello'
+
+    parent.mount('/sub/', child)
+
+    for info in parent.list_routes():
+        print(info.rule, info.mountpoint)
+
+    # /sub/hello /sub/
+
+This applies to both Bottle sub-application mounts and WSGI application mounts.

@@ -89,6 +89,7 @@ import _thread as thread
 from urllib.parse import urljoin, SplitResult as UrlSplitResult
 from urllib.parse import urlencode, quote as urlquote, unquote as urlunquote
 from http.cookies import SimpleCookie, Morsel, CookieError
+from collections import namedtuple
 from collections.abc import MutableMapping as DictMixin
 from types import ModuleType as new_module
 import pickle
@@ -97,6 +98,7 @@ import configparser
 from datetime import timezone
 UTC = timezone.utc
 import inspect
+import warnings
 
 json_loads = lambda s: json_lds(touni(s))
 callable = lambda x: hasattr(x, '__call__')
@@ -464,6 +466,20 @@ class Router:
         raise HTTPError(404, "Not found: " + repr(path))
 
 
+RouteInfo = namedtuple('RouteInfo', [
+    'rule',           # str: URL rule (post-mount prefix if applicable)
+    'method',         # str: HTTP method ('GET', 'POST', etc.)
+    'callback',       # callable: original unwrapped callback
+    'callback_name',  # str: 'module:name' identifier
+    'name',           # str or None: named-route identifier
+    'params',         # tuple of str: dynamic wildcard parameter names
+    'plugins',        # tuple: route-specific plugin objects
+    'is_dynamic',     # bool: True if rule contains wildcards
+    'mountpoint',     # str or None: mount prefix if from mounted app
+    'config',         # dict: route-specific config (excludes inherited keys)
+])
+
+
 class Route:
     """ This class wraps a route callback along with route specific metadata and
         configuration and applies Plugins on demand. It is also responsible for
@@ -560,6 +576,56 @@ class Route:
         return [p.name for p in sig.parameters.values() if p.kind in (
             p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY
         )]
+
+    def get_params(self):
+        """ Return a list of dynamic parameter names defined in this route's
+            URL rule. Returns an empty list for static rules or ``None``
+            rules. """
+        if not self.rule:
+            return []
+        return [
+            name for name, filtr, _conf in self.app.router._itertokens(self.rule)
+            if filtr
+        ]
+
+    def as_info(self):
+        """ Return a :class:`RouteInfo` namedtuple describing this route.
+
+            The snapshot includes the original callback, dynamic parameter
+            names, route-specific plugins, mount information and any
+            route-specific configuration (excluding inherited app config)."""
+        cb = self.get_undecorated_callback()
+        cb_name = '%s:%s' % (
+            getattr(cb, '__module__', '?'),
+            getattr(cb, '__name__', '?'),
+        )
+        params = tuple(self.get_params())
+
+        # Detect mount point:
+        # - WSGI mount flattens {'mountpoint': {'prefix': ..., 'target': ...}}
+        #   into 'mountpoint.prefix' / 'mountpoint.target' via load_dict
+        # - Bottle-app mount sets '_mount.prefix' on the child app config
+        mountpoint = None
+        mp_prefix = self.config.get('mountpoint.prefix')
+        if mp_prefix:
+            mountpoint = mp_prefix
+        elif self.config.get('_mount.prefix'):
+            mountpoint = self.config['_mount.prefix']
+
+        # Route-specific config only (exclude inherited/virtual and internal keys)
+        virtual = getattr(self.config, '_virtual_keys', set())
+        user_config = {
+            k: v for k, v in self.config.items()
+            if k not in virtual and not k.startswith('_')
+        }
+
+        return RouteInfo(
+            rule=self.rule, method=self.method,
+            callback=self.callback, callback_name=cb_name,
+            name=self.name, params=params,
+            plugins=tuple(self.plugins), is_dynamic=bool(params),
+            mountpoint=mountpoint, config=user_config,
+        )
 
     def get_config(self, key, default=None):
         """ Lookup a config field and return its value, first checking the
@@ -843,6 +909,88 @@ class Bottle:
         self.routes.append(route)
         self.router.add(route.rule, route.method, route, name=route.name)
         if DEBUG: route.prepare()
+
+    def list_routes(self, method=None, name=None, rule=None):
+        """ Return a list of :class:`RouteInfo` namedtuples describing all
+            registered routes in registration order.
+
+            :param method: Filter by HTTP method string (case-insensitive).
+            :param name:   Filter by exact named-route identifier.
+            :param rule:   Filter by substring match on the URL rule.
+        """
+        result = []
+        _method = method.upper() if method else None
+        for route in self.routes:
+            if _method and route.method != _method:
+                continue
+            if name is not None and route.name != name:
+                continue
+            if rule is not None and rule not in route.rule:
+                continue
+            result.append(route.as_info())
+        return result
+
+    def check_routes(self):
+        """ Scan registered routes for duplicate or conflicting registrations.
+
+            Returns a list of human-readable warning strings. Each issue is
+            also emitted via :func:`warnings.warn` as a
+            :exc:`RuntimeWarning`.
+
+            Detected issues:
+
+            - Duplicate (rule, method) pairs with different callbacks
+            - Named-route collisions (same name, different rules/callbacks)
+            - ANY-method shadowing of specific-method routes
+        """
+        issues = []
+        seen_rules = {}   # (rule, method) -> Route
+        seen_names = {}   # name -> Route
+
+        for route in self.routes:
+            # Duplicate (rule, method)
+            key = (route.rule, route.method)
+            if key in seen_rules:
+                prev = seen_rules[key]
+                if prev.callback is not route.callback:
+                    msg = ("Duplicate route: %s %s is handled by %r but was "
+                           "previously registered by %r"
+                           % (route.method, route.rule,
+                              route.callback, prev.callback))
+                    issues.append(msg)
+                    warnings.warn(msg, RuntimeWarning, stacklevel=2)
+            else:
+                seen_rules[key] = route
+
+            # Named-route collision
+            if route.name:
+                if route.name in seen_names:
+                    prev = seen_names[route.name]
+                    if prev.rule != route.rule or prev.callback is not route.callback:
+                        msg = ("Named route %r is used by multiple different "
+                               "callbacks: %s %s and %s %s"
+                               % (route.name, prev.method, prev.rule,
+                                  route.method, route.rule))
+                        issues.append(msg)
+                        warnings.warn(msg, RuntimeWarning, stacklevel=2)
+                else:
+                    seen_names[route.name] = route
+
+            # ANY-method shadowing
+            if route.method == 'ANY':
+                for m in ('GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD'):
+                    other_key = (route.rule, m)
+                    if other_key in seen_rules:
+                        prev = seen_rules[other_key]
+                        if prev.callback is not route.callback:
+                            msg = ("Route %s %s (callback %r) is shadowed by "
+                                   "ANY route %s (callback %r)"
+                                   % (m, route.rule, prev.callback,
+                                      route.rule, route.callback))
+                            issues.append(msg)
+                            warnings.warn(msg, RuntimeWarning, stacklevel=2)
+
+        return issues
 
     def route(self,
               path=None,

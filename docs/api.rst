@@ -135,6 +135,9 @@ Data Structures
 
       Return the current default application and remove it from the stack.
 
+.. autoclass:: RouteInfo
+   :members:
+
 .. autoclass:: ConfigDict
    :members:
 
